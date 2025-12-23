@@ -1,4 +1,3 @@
-# train.py
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -16,41 +15,9 @@ from lightning.pytorch.loggers import CSVLogger
 import pandas as pd
 import torchvision.transforms as T
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-
+from torchvision import models  # added for ResNet50
 
 OUT_DIR = "out"
-
-# custom CNN model. feel free to modify and add more layers if needed
-class CustomCNN(nn.Module):
-    def __init__(self, num_classes=5):
-        super(CustomCNN, self).__init__()
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2)
-        )
-        self.conv2 = nn.Sequential(
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2)
-        )
-        self.conv3 = nn.Sequential(
-            nn.Conv2d(64, 128, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2)
-        )
-        self.fc1 = nn.Linear(128 * 28 * 28, 512)
-        self.dropout = nn.Dropout(p=0.5)
-        self.fc2 = nn.Linear(512, num_classes)
-
-    def forward(self, x):
-        x = self.conv1(x)
-        x = self.conv2(x)
-        x = self.conv3(x)
-        x = x.view(x.size(0), -1)
-        x = self.fc1(x)
-        x = self.fc2(x)
-        return x
 
 class AptosDataModule(L.LightningDataModule):
     def __init__(self, csv_file, root_dir, batch_size=64, num_workers=4):
@@ -59,8 +26,9 @@ class AptosDataModule(L.LightningDataModule):
         self.root_dir = root_dir
         self.batch_size = batch_size
         self.num_workers = num_workers
-        # augmentations and normalization
+        # augmentations and normalization (images are preprocessed to 256x256)
         self.train_transform = T.Compose([
+            T.RandomCrop(224),  # Random crop for augmentation
             T.RandomHorizontalFlip(),
             T.RandomVerticalFlip(),
             T.RandomRotation(30),
@@ -68,8 +36,9 @@ class AptosDataModule(L.LightningDataModule):
             T.ToTensor(),
             T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])
-        # only normalize for validation
+        # only crop and normalize for validation
         self.val_transform = T.Compose([
+            T.CenterCrop(224),  # Center crop for consistency
             T.ToTensor(),
             T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])
@@ -107,7 +76,19 @@ class AptosCNN(L.LightningModule):
     def __init__(self, lr=1e-3, num_classes=5):
         super().__init__()
         self.save_hyperparameters()
-        self.model = CustomCNN(num_classes)
+        # use pretrained ResNet50
+        self.model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        # replace the final classification layer for 5 classes
+        num_ftrs = self.model.fc.in_features
+        self.model.fc = nn.Linear(num_ftrs, num_classes)
+        
+        # Freeze earlier layers, fine-tune later layers (e.g., layer4 and fc)
+        for param in self.model.parameters():
+            param.requires_grad = False
+        for name, param in self.model.named_parameters():
+            if "layer4" in name or "fc" in name:
+                param.requires_grad = True
+        
         self.criterion = None  # we set it on fit start
         self.train_preds = []
         self.train_labels = []
@@ -178,7 +159,7 @@ class AptosCNN(L.LightningModule):
         self.log('val_macro_f1', f1)
 
     def configure_optimizers(self):
-        optimizer = optim.Adam(self.parameters(), lr=self.hparams.lr)
+        optimizer = optim.Adam(filter(lambda p: p.requires_grad, self.parameters()), lr=self.hparams.lr)  # updated to only optimize trainable params
         scheduler = ReduceLROnPlateau(optimizer, mode='max', factor=0.1, patience=3, verbose=True)
         return {
             'optimizer': optimizer,
@@ -190,7 +171,7 @@ class AptosCNN(L.LightningModule):
             }
         }
 
-def train_model(epochs=15, batch_size=64, lr=1e-3):
+def train_model(epochs=40, batch_size=64, lr=1e-3, resume_from_checkpoint=None):
     dm = AptosDataModule('train.csv', 'preprocessed_train_images', batch_size=batch_size)
     model = AptosCNN(lr=lr)
     checkpoint_callback = ModelCheckpoint(
@@ -221,7 +202,9 @@ def train_model(epochs=15, batch_size=64, lr=1e-3):
     # compute confusion matrix and classification report on validation set using the best model
     val_dl = dm.val_dataloader()
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    loaded_model = CustomCNN()
+    loaded_model = models.resnet50(weights=None)  # Load blank ResNet50 for state_dict compatibility
+    num_ftrs = loaded_model.fc.in_features
+    loaded_model.fc = nn.Linear(num_ftrs, 5)  # Match the modified fc layer
     loaded_model.load_state_dict(model_state_dict)
     loaded_model.to(device)
     loaded_model.eval()
